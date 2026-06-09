@@ -187,8 +187,6 @@ def run_web_server():
     except Exception as e:
         log(f"Web server error: {e}")
 
-threading.Thread(target=run_web_server, daemon=True).start()
-
 # === STATUS REFRESH ===
 def status_refresh_loop():
     while True:
@@ -203,8 +201,6 @@ def status_refresh_loop():
         except Exception as e:
             log(f"Status refresh error: {e}")
         time.sleep(60)
-
-threading.Thread(target=status_refresh_loop, daemon=True).start()
 
 # === BLE ADVERTISEMENT PARSER ===
 def parse_ad(data):
@@ -222,6 +218,9 @@ def parse_ad(data):
         elif ad_type == 0x08:
             try: result['short_name'] = ad_data.decode('utf-8')
             except: pass
+        elif ad_type == 0x19 and len(ad_data) >= 2:
+            # SIG Appearance category (uint16 LE) - device-type hint
+            result['appearance'] = struct.unpack('<H', ad_data[:2])[0]
         elif ad_type == 0xFF:
             result['manufacturer_data'] = ad_data.hex()
             if len(ad_data) >= 2:
@@ -251,6 +250,8 @@ def send_to_server(data):
 
 # === MAIN BLE LOOP ===
 def main():
+    threading.Thread(target=run_web_server, daemon=True).start()
+    threading.Thread(target=status_refresh_loop, daemon=True).start()
     log(f"Starting BLE forwarder on {HOSTNAME}")
     log(f"hci0 exists: {os.path.exists('/sys/class/bluetooth/hci0')}")
     log(f"blesemd running: {bool(subprocess.run(['pidof','blesemd'], capture_output=True).stdout.strip())}")
@@ -310,6 +311,7 @@ def main():
             if data[0] != 0x04 or data[1] != 0x3E or data[3] != 0x02: continue
 
             addr = ':'.join(f'{b:02X}' for b in reversed(data[7:13]))
+            addr_type = data[6]  # 0=public, 1=random (BT Core LE Adv Report)
             ad_len = min(data[13], len(data) - 15)
             if ad_len < 0: continue
             ad_data = data[14:14 + ad_len]
@@ -337,6 +339,7 @@ def main():
 
             payload = {
                 'mac': addr, 'rssi': rssi, 'timestamp': int(now),
+                'addr_type': addr_type,
                 'hostname': HOSTNAME, 'raw_ad': ad_data.hex(), **parsed
             }
 

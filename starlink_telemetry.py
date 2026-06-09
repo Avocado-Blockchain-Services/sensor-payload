@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Starlink telemetry collector - TEST harness.
+"""Starlink telemetry collector.
 
 Queries the Starlink dish (192.168.100.1:9200) and router (192.168.1.1:9000)
 gRPC APIs via a `grpcurl` binary, extracts a relevant subset, and POSTs it to
-the SAME endpoint the BLE forwarder uses. Run manually on the RUTX11 to
-prototype before folding anything into deploy/router_startup.sh.
+the listener's /starlink endpoint (SERVER_URL). This is a DIFFERENT endpoint
+from the BLE forwarder's /sensor - distinct request model and Pub/Sub topic
+server-side - so the two must not share a URL. Launched by
+deploy/router_startup.sh; also runnable manually on the RUTX11 for debugging.
 
 Usage (on the router, grpcurl already downloaded to /tmp):
     SENSOR_API_KEY='sk_live_...' python3 starlink_telemetry.py            # send once
@@ -30,13 +32,13 @@ import sys
 import time
 
 # === CONFIG ===
-SERVER_URL = os.environ.get("SERVER_URL", "https://listener.amps-ia.com/sensor")
+SERVER_URL = os.environ.get("SERVER_URL", "https://listener.amps-ia.com/starlink")
 API_KEY = os.environ.get("SENSOR_API_KEY", "")
 GRPCURL = os.environ.get("GRPCURL", "/tmp/grpcurl")
 DISH = os.environ.get("STARLINK_DISH", "192.168.100.1:9200")
 ROUTER = os.environ.get("STARLINK_ROUTER", "192.168.1.1:9000")
 HOSTNAME = socket.gethostname()
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # carrier-grade NAT range (RFC 6598) - a WAN IP here means no public IPv4
 CGNAT_NET = "100."  # 100.64.0.0/10; crude prefix check is fine for a flag
@@ -45,11 +47,35 @@ CGNAT_NET = "100."  # 100.64.0.0/10; crude prefix check is fine for a flag
 # Max one active speedtest per day; persisted so a reboot can't reset the clock.
 SPEEDTEST_MIN_INTERVAL_S = int(os.environ.get("SPEEDTEST_MIN_INTERVAL_S", 86400))
 STATE_FILE = os.environ.get("STARLINK_STATE_FILE", "/etc/starlink_telemetry.state")
+# Hard bound on per-send history samples regardless of firmware ring size
+# (current fw rings ~900s; older fw rings 12h). Worst-case payload ~40 KB.
+MAX_HISTORY_SAMPLES = int(os.environ.get("MAX_HISTORY_SAMPLES", 900))
 # Restricted-reason values that mean "line is NOT throttled" -> safe to test.
 # Anything else (e.g. OVERAGE_LIMIT) is treated as throttled. NOTE: confirm the
 # exact unthrottled value on a fresh-month dish and add it here if different.
 UNRESTRICTED_REASONS = {None, "", "OKAY", "NO_LIMIT", "UNRESTRICTED",
                         "BANDWIDTH_RESTRICTED_REASON_NONE"}
+
+# Per-client raw fields dropped at the edge before forwarding. Everything else is
+# sent near-raw and parsed/typed by amps-sensor-service, which also joins each
+# MAC against the device registry. We drop only what's useless to us AND either
+# higher-sensitivity or pure router internals:
+#   captiveClientId  - opaque per-device fingerprint (no captive portal in use)
+#   ipv6Addresses    - globally-routable, low analytic value, higher sensitivity
+#                      than the LAN view we keep
+#   fqcodelInfo / swqChecks / steerState / clientId / hopsFromController
+#                    - queue/mesh internals with no analytic use
+# Kept on purpose: macAddress, ipAddress, name, rxStats/txStats, signalStrength,
+# snr, iface, dhcp* - device identity + connectivity health the service needs.
+CLIENT_DROP_KEYS = {
+    "captiveClientId",
+    "ipv6Addresses",
+    "fqcodelInfo",
+    "swqChecks",
+    "steerState",
+    "clientId",
+    "hopsFromController",
+}
 
 
 def log(msg):
@@ -89,6 +115,30 @@ def true_alerts(alerts):
     if not isinstance(alerts, dict):
         return []
     return [k for k, v in alerts.items() if v is True]
+
+
+def slice_ring(arr, current, last_counter, cap):
+    """Chronologically unwrap the new samples from a dish ring-buffer array.
+
+    The dish stores the sample for counter ``i`` at index ``i % len(arr)``;
+    ``current`` is a monotonically increasing per-second counter. Returns
+    ``(samples, gap_s)``: at most ``cap`` samples for counters
+    ``[current - take, current)`` (newest sample is ``current - 1``), plus
+    the count of seconds that elapsed since ``last_counter`` but are no longer
+    recoverable (older than the ring, or dropped by the cap). First run and
+    counter reset (dish reboot makes ``last_counter > current``) both fall
+    back to the full available ring with gap 0.
+    """
+    n = len(arr or [])
+    if n == 0 or not isinstance(current, int) or current <= 0:
+        return [], 0
+    # None, 0, or a value ahead of current (dish reboot) -> treat as first run
+    known_last = isinstance(last_counter, int) and 0 < last_counter <= current
+    span = (current - last_counter) if known_last else n
+    take = min(span, n, cap)
+    samples = [arr[i % n] for i in range(current - take, current)]
+    gap = (span - take) if known_last else 0
+    return samples, gap
 
 
 def load_state():
@@ -292,72 +342,66 @@ def collect_router():
     for c in w.get("clients", []):
         if c.get("role") == "CONTROLLER":
             continue  # the router itself
-        rx = c.get("rxStats", {}) or {}
-        tx = c.get("txStats", {}) or {}
-        clients.append({
-            "name": c.get("name"),
-            "ip": c.get("ipAddress"),
-            "mac": c.get("macAddress"),          # PII - hash before production
-            "iface": c.get("iface"),
-            "wifi_signal": c.get("signalStrength"),
-            "wifi_snr": c.get("snr"),
-            "rx_rate_mbps": rx.get("rateMbps"),
-            "tx_rate_mbps": tx.get("rateMbps"),
-            "rx_thr_mbps": _round(rx.get("throughputMbpsLast15sAvg"), 4),
-            "tx_thr_mbps": _round(tx.get("throughputMbpsLast15sAvg"), 4),
-            "download_mb": c.get("downloadMb"),
-            "lease_active": c.get("dhcpLeaseActive"),
-            "alerts": true_alerts(c.get("alerts")),
-        })
+        # Forward each client near-raw (minus CLIENT_DROP_KEYS). Field selection,
+        # type normalization (e.g. "65087" -> int, 1.66e-11 -> 0), and the MAC ->
+        # device-registry join all happen server-side in amps-sensor-service.
+        clients.append({k: v for k, v in c.items() if k not in CLIENT_DROP_KEYS})
     return router, clients
 
 
-def collect_history():
-    """Passive throughput/latency proxy from the dish ring buffer (get_history).
+HISTORY_FIELDS = {
+    "downlink_bps": "downlinkThroughputBps",
+    "uplink_bps": "uplinkThroughputBps",
+    "latency_ms": "popPingLatencyMs",
+    "drop_rate": "popPingDropRate",
+}
 
-    No active data is sent - these are samples the dish already recorded. Peak
-    is the useful 'best speed recently achieved'; avg includes idle time so it
-    runs low. On a throttled line both reflect the throttle, not raw capacity.
+
+def collect_history(last_counter):
+    """Per-second slice of the dish ring buffer (get_history).
+
+    Returns (block, end_counter): the history_samples payload block holding
+    only samples newer than last_counter (bounded by MAX_HISTORY_SAMPLES),
+    and the dish counter the caller must persist once the send is confirmed.
+    Returns (None, None) if the dish is unreachable; (None, current) if there
+    are simply no new samples yet.
     """
     h = grpc_call(DISH, '{"get_history":{}}')
     if not h:
-        return None
+        return None, None
     d = h.get("dishGetHistory", {})
-
-    def stats_mbps(arr):
-        nums = [x for x in (arr or []) if isinstance(x, (int, float))]
-        if not nums:
-            return None
-        return {"peak": _round(max(nums) / 1e6, 2),
-                "avg": _round(sum(nums) / len(nums) / 1e6, 3)}
-
-    def stats_ms(arr):
-        nums = [x for x in (arr or []) if isinstance(x, (int, float))]
-        if not nums:
-            return None
-        return {"peak": _round(max(nums), 1), "avg": _round(sum(nums) / len(nums), 1)}
-
-    dl = d.get("downlinkThroughputBps", [])
-    ul = d.get("uplinkThroughputBps", [])
-    return {
-        "window_samples": len(dl or []),
-        "downlink_mbps": stats_mbps(dl),
-        "uplink_mbps": stats_mbps(ul),
-        "latency_ms": stats_ms(d.get("popPingLatencyMs", [])),
-    }
+    current = _int(d.get("current"))  # uint64 arrives as a JSON string
+    if not isinstance(current, int) or current <= 0:
+        return None, None
+    if isinstance(last_counter, int) and last_counter > current:
+        log(f"history: counter reset (last={last_counter} > current={current}) - dish reboot, resending ring")
+        last_counter = None
+    block = {"start_counter": 0, "sample_count": 0, "gap_s": 0}
+    n = 0
+    for out_name, src_name in HISTORY_FIELDS.items():
+        samples, gap = slice_ring(d.get(src_name), current, last_counter, MAX_HISTORY_SAMPLES)
+        block[out_name] = samples
+        block["gap_s"] = max(block["gap_s"], gap)
+        n = max(n, len(samples))
+    if n == 0:
+        return None, current
+    block["sample_count"] = n
+    block["start_counter"] = current - n
+    if block["gap_s"]:
+        log(f"history: gap_s={block['gap_s']} samples lost (ring/cap bound)")
+    return block, current
 
 
-def build_payload(execute_speedtest=False, force_speedtest=False):
+def build_payload(execute_speedtest=False, force_speedtest=False, last_history_counter=None):
     dish = collect_dish()
     router, clients = collect_router()
-    history = collect_history()
+    history, end_counter = collect_history(last_history_counter)
     speedtest = evaluate_speedtest(dish, execute_speedtest, force_speedtest)
 
     # composite, at-a-glance health flags derived from raw fields
     health = {}
     if dish:
-        health["throttled"] = (dish.get("dl_restricted_reason") not in (None, "OKAY", "")
-                               or dish.get("ul_restricted_reason") not in (None, "OKAY", ""))
+        health["throttled"] = is_throttled(dish)
         health["obstructed"] = (dish.get("obstruction_fraction") or 0) > 0.01
         health["dish_ready"] = dish.get("ready")
     if router:
@@ -365,12 +409,16 @@ def build_payload(execute_speedtest=False, force_speedtest=False):
         health["high_drop"] = (router.get("pop_ping_drop_5m") or 0) > 0.05
     if history:
         # recent best achieved throughput - the at-a-glance "speed" number
-        health["dl_peak_mbps"] = (history.get("downlink_mbps") or {}).get("peak")
-        health["ul_peak_mbps"] = (history.get("uplink_mbps") or {}).get("peak")
+        dl = [x for x in history["downlink_bps"] if isinstance(x, (int, float))]
+        ul = [x for x in history["uplink_bps"] if isinstance(x, (int, float))]
+        if dl:
+            health["dl_peak_mbps"] = _round(max(dl) / 1e6, 2)
+        if ul:
+            health["ul_peak_mbps"] = _round(max(ul) / 1e6, 2)
     health["client_count"] = len(clients)
 
     # heartbeat-compatible base so the existing listener accepts it unchanged
-    return {
+    payload = {
         "mac": "00:00:00:00:00:00",
         "mfr_id": 0,
         "mfr_payload": "starlink_telemetry",
@@ -384,9 +432,11 @@ def build_payload(execute_speedtest=False, force_speedtest=False):
         "dish": dish,
         "router": router,
         "clients": clients,
-        "throughput": history,
         "speedtest": speedtest,
     }
+    if history:
+        payload["history_samples"] = history
+    return payload, end_counter
 
 
 def send(payload):
@@ -423,16 +473,26 @@ def _int(v):
 
 
 def once(print_only, force_speedtest=False):
+    state = load_state()
     # dry run (--print) never triggers a real, data-consuming speedtest
-    payload = build_payload(execute_speedtest=not print_only,
-                            force_speedtest=force_speedtest)
+    payload, end_counter = build_payload(
+        execute_speedtest=not print_only,
+        force_speedtest=force_speedtest,
+        last_history_counter=state.get("last_history_counter"),
+    )
     if print_only:
         print(json.dumps(payload, indent=2))
         return True
     if not API_KEY:
         log("SENSOR_API_KEY not set - refusing to send (use --print to preview)")
         return False
-    return send(payload)
+    ok = send(payload)
+    if ok and end_counter:
+        # re-load: evaluate_speedtest may have saved state meanwhile
+        state = load_state()
+        state["last_history_counter"] = end_counter
+        save_state(state)
+    return ok
 
 
 def main():
