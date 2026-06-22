@@ -7,6 +7,7 @@ import socket, struct, json, time, subprocess, os, threading
 SERVER_URL = os.environ.get("SERVER_URL", "https://listener.amps-ia.com/sensor")
 API_KEY = os.environ.get("SENSOR_API_KEY", "")
 SEND_INTERVAL = 10
+BLE_STALL_TIMEOUT = int(os.environ.get("BLE_STALL_TIMEOUT", "300"))
 FILTER_MACS = []
 HOSTNAME = socket.gethostname()
 
@@ -23,6 +24,37 @@ MFR_NAMES = {
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+# === BLE-STALL WATCHDOG ===
+def is_stalled(now, last_packet_time, timeout):
+    # True once the BLE receive path has been silent for >= timeout seconds.
+    return (now - last_packet_time) >= timeout
+
+
+def stall_diagnostics(now, last_packet_time, packets_sent):
+    # One-line breadcrumb emitted before a self-heal exit, so the unknown root
+    # trigger leaves evidence in `logread -e ble_forwarder`.
+    silence = int(now - last_packet_time)
+    try:
+        blesemd = subprocess.run(['pidof', 'blesemd'],
+                                 capture_output=True, timeout=5).stdout.decode().strip()
+    except Exception:
+        blesemd = ''
+    hci = 'yes' if os.path.exists('/sys/class/bluetooth/hci0') else 'no'
+    return (f"BLE STALL: no packets for {silence}s; "
+            f"blesemd={blesemd or 'none'}; hci0={hci}; "
+            f"packets_sent={packets_sent}; exiting for supervisor reset")
+
+
+def syslog(msg):
+    # Mirror key events into the router syslog (visible via `logread -e ble_forwarder`)
+    # without needing an rc.local change, then also print to stdout. Never raises.
+    try:
+        subprocess.run(['logger', '-t', 'ble_forwarder', msg],
+                       capture_output=True, timeout=5)
+    except Exception:
+        pass
+    log(msg)
 
 # === SHARED STATUS ===
 STATUS = {
@@ -284,6 +316,7 @@ def main():
     last_heartbeat = 0
     packets_sent = 0
     consecutive_errors = 0
+    last_packet_time = time.time()  # BLE-stall watchdog: time of last valid adv report
 
     while True:
         try:
@@ -309,6 +342,8 @@ def main():
 
             if len(data) < 14: continue
             if data[0] != 0x04 or data[1] != 0x3E or data[3] != 0x02: continue
+
+            last_packet_time = now  # BLE receive path alive — refresh stall watchdog
 
             addr = ':'.join(f'{b:02X}' for b in reversed(data[7:13]))
             addr_type = data[6]  # 0=public, 1=random (BT Core LE Adv Report)
@@ -360,6 +395,10 @@ def main():
         except socket.timeout:
             log("No BLE packets in last 10s")
             consecutive_errors = 0
+            if is_stalled(time.time(), last_packet_time, BLE_STALL_TIMEOUT):
+                syslog(stall_diagnostics(time.time(), last_packet_time, packets_sent))
+                import sys
+                sys.exit(1)
             continue
         except Exception as e:
             log(f"Error: {e}")
